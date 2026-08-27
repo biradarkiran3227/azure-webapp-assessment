@@ -27,7 +27,7 @@ The assessment is intentionally designed as an architecture/code exercise. The A
 
 ![alt text]
 
-(<Untitled Diagram.drawio (2).png>)
+(Diagram.drawio.png>)
 
 
 
