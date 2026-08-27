@@ -1,0 +1,17 @@
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+*.tfvars.local
+.env
+.env.*
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+dist/
+build/
+*.zip

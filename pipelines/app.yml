@@ -1,0 +1,210 @@
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - app/*
+      - pipelines/app.yml
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - app/*
+      - pipelines/app.yml
+
+variables:
+  azureServiceConnection: 'sc-azure-platform-wif'
+  pythonVersion: '3.12'
+
+stages:
+- stage: Build
+  displayName: Build and Test
+  jobs:
+  - job: build
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - checkout: self
+
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: $(pythonVersion)
+
+    - script: |
+        python -m pip install --upgrade pip
+        pip install -r app/requirements.txt
+        python -m compileall app
+        python -c "from app.app import app; assert app.test_client().get('/health').status_code == 200"
+      displayName: Install dependencies and test
+
+    - task: ArchiveFiles@2
+      displayName: Package application
+      inputs:
+        rootFolderOrFile: 'app'
+        includeRootFolder: false
+        archiveType: zip
+        archiveFile: '$(Build.ArtifactStagingDirectory)/webapp-$(Build.BuildId).zip'
+        replaceExistingArchive: true
+
+    - publish: '$(Build.ArtifactStagingDirectory)/webapp-$(Build.BuildId).zip'
+      artifact: webapp
+
+- stage: Dev
+  displayName: Deploy Dev
+  dependsOn: Build
+  jobs:
+  - deployment: deployDev
+    environment: dev-app
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: webapp
+
+          - task: AzureCLI@2
+            displayName: Configure Dev app settings
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                APP_NAME=$(az webapp list --query "[?contains(name, 'app-acme-dev-webapp')].name | [0]" -o tsv)
+                RG=$(az webapp list --query "[?name=='$APP_NAME'].resourceGroup" -o tsv)
+
+                az webapp config appsettings set                   --resource-group "$RG"                   --name "$APP_NAME"                   --settings                     APP_ENV=dev                     RELEASE_ID="$(Build.BuildId)"                     SAMPLE_API_KEY='@Microsoft.KeyVault(VaultName=kv-acme-dev-webapp;SecretName=sample-api-key)'
+
+          - task: AzureWebApp@1
+            displayName: Deploy Dev application
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              appType: webAppLinux
+              appName: 'app-acme-dev-webapp'
+              package: '$(Pipeline.Workspace)/webapp/webapp-$(Build.BuildId).zip'
+
+- stage: PreProd
+  displayName: Deploy Pre-Prod
+  dependsOn: Dev
+  condition: succeeded()
+  jobs:
+  - deployment: deployPreProd
+    environment: preprod-app
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: webapp
+
+          - task: AzureCLI@2
+            displayName: Configure Pre-Prod app settings
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                APP_NAME='app-acme-preprod-webapp'
+                RG=$(az webapp list --query "[?name=='$APP_NAME'].resourceGroup" -o tsv)
+
+                az webapp config appsettings set                   --resource-group "$RG"                   --name "$APP_NAME"                   --settings                     APP_ENV=preprod                     RELEASE_ID="$(Build.BuildId)"                     SAMPLE_API_KEY='@Microsoft.KeyVault(VaultName=kv-acme-preprod-webapp;SecretName=sample-api-key)'
+
+          - task: AzureWebApp@1
+            displayName: Deploy Pre-Prod application
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              appType: webAppLinux
+              appName: 'app-acme-preprod-webapp'
+              package: '$(Pipeline.Workspace)/webapp/webapp-$(Build.BuildId).zip'
+
+- stage: Prod
+  displayName: Deploy Production Slot
+  dependsOn: PreProd
+  condition: succeeded()
+  jobs:
+  - deployment: deployProdSlot
+    environment: prod-app-staging
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: webapp
+
+          - task: AzureCLI@2
+            displayName: Configure Production staging slot
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                APP_NAME='app-acme-prod-webapp'
+                RG=$(az webapp list --query "[?name=='$APP_NAME'].resourceGroup" -o tsv)
+
+                az webapp config appsettings set                   --resource-group "$RG"                   --name "$APP_NAME"                   --slot staging                   --settings                     APP_ENV=prod                     RELEASE_ID="$(Build.BuildId)"                     SAMPLE_API_KEY='@Microsoft.KeyVault(VaultName=kv-acme-prod-webapp;SecretName=sample-api-key)'
+
+          - task: AzureWebApp@1
+            displayName: Deploy to Production staging slot
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              appType: webAppLinux
+              appName: 'app-acme-prod-webapp'
+              deployToSlotOrASE: true
+              resourceGroupName: 'rg-acme-prod-webapp'
+              slotName: staging
+              package: '$(Pipeline.Workspace)/webapp/webapp-$(Build.BuildId).zip'
+
+          - task: AzureCLI@2
+            displayName: Smoke test staging slot
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                URL="https://app-acme-prod-webapp-staging.azurewebsites.net/health"
+                echo "Smoke testing $URL"
+                for i in {1..12}; do
+                  if curl --fail --silent --show-error "$URL"; then
+                    echo "Staging health check passed."
+                    exit 0
+                  fi
+                  sleep 10
+                done
+                echo "Staging health check failed."
+                exit 1
+
+- stage: ProdSwap
+  displayName: Production Approval and Slot Swap
+  dependsOn: Prod
+  condition: succeeded()
+  jobs:
+  - deployment: swap
+    environment: prod-app-swap
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureCLI@2
+            displayName: Swap staging to production
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az webapp deployment slot swap                   --resource-group 'rg-acme-prod-webapp'                   --name 'app-acme-prod-webapp'                   --slot staging                   --target-slot production

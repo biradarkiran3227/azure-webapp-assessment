@@ -1,0 +1,10 @@
+variable "environment" { type = string }
+variable "project_name" { type = string }
+variable "name_prefix" { type = string }
+variable "location" { type = string }
+variable "app_service_sku" { type = string }
+variable "worker_count" { type = number }
+variable "allowed_ip_cidrs" { type = list(string) }
+variable "enable_production_slot" { type = bool }
+variable "create_demo_certificate" { type = bool }
+variable "tags" { type = map(string) }
